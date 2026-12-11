@@ -15,11 +15,14 @@ STATE_FILE = "state.json"
 client = Client()
 
 def send(text):
-    requests.post(
+    r = requests.post(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage",
         json={"chat_id": CHAT_ID, "text": text},
         timeout=15,
     )
+    print("TELEGRAM:", r.status_code, r.text)
+
+send("🔧 test from GitHub")
 
 def get_df(pair, res, minutes):
     to_t = int(time.time())
