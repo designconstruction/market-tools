@@ -1,0 +1,3 @@
+coindcx
+pandas
+requests
