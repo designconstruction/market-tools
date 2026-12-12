@@ -1,5 +1,6 @@
 import os, json, time
 from concurrent.futures import ThreadPoolExecutor
+import numpy as np
 import pandas as pd
 import requests
 from coindcx import Client
@@ -10,6 +11,7 @@ CHAT_ID = os.environ["CHAT_ID"]
 TIMEFRAMES = {"15m": ("15", 15), "1h": ("60", 60)}
 SL_PCT = 2.0
 TP_PCT = 6.0
+ADX_MIN = 20          # skip crossovers when ADX is below this (sideways market)
 STATE_FILE = "state.json"
 WORKERS = 5
 
@@ -34,6 +36,19 @@ def get_pairs():
         print("pair list error:", ex)
     return ["B-BTC_USDT", "B-ETH_USDT"]
 
+def add_adx(df, n=14):
+    h, l, c = df["high"], df["low"], df["close"]
+    up = h.diff()
+    down = -l.diff()
+    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
+    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / n, adjust=False).mean()
+    plus_di = 100 * plus_dm.ewm(alpha=1 / n, adjust=False).mean() / atr
+    minus_di = 100 * minus_dm.ewm(alpha=1 / n, adjust=False).mean() / atr
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di)
+    df["adx"] = dx.ewm(alpha=1 / n, adjust=False).mean()
+
 def get_df(pair, res, minutes):
     to_t = int(time.time())
     from_t = to_t - minutes * 60 * 300
@@ -43,6 +58,7 @@ def get_df(pair, res, minutes):
         df[c] = df[c].astype(float)
     df["ema"] = df["close"].ewm(span=50, adjust=False).mean()
     df["ma"] = df["close"].rolling(50).mean()
+    add_adx(df)
     return df.iloc[:-1]   # drop the unfinished candle
 
 def process(job):
@@ -60,13 +76,16 @@ def process(job):
             prev, cur = df.iloc[i - 1], df.iloc[i]
             if int(cur["time"]) <= old_t:
                 continue
+            if not (cur["adx"] >= ADX_MIN):
+                continue   # sideways market, skip
+            adx = f"{cur['adx']:.0f}"
             if prev["ema"] <= prev["ma"] and cur["ema"] > cur["ma"]:
                 e = cur["high"]
-                msgs.append(f"🟢 LONG SIGNAL\n{name} | {label}\nEntry: {e:.6g}\n"
+                msgs.append(f"🟢 LONG SIGNAL\n{name} | {label} | ADX {adx}\nEntry: {e:.6g}\n"
                             f"SL: {e*(1-SL_PCT/100):.6g}\nTP: {e*(1+TP_PCT/100):.6g}")
             elif prev["ema"] >= prev["ma"] and cur["ema"] < cur["ma"]:
                 e = cur["low"]
-                msgs.append(f"🔴 SHORT SIGNAL\n{name} | {label}\nEntry: {e:.6g}\n"
+                msgs.append(f"🔴 SHORT SIGNAL\n{name} | {label} | ADX {adx}\nEntry: {e:.6g}\n"
                             f"SL: {e*(1+SL_PCT/100):.6g}\nTP: {e*(1-TP_PCT/100):.6g}")
         return pair, label, last_t, msgs
     except Exception as ex:
