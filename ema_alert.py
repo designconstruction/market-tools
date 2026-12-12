@@ -11,8 +11,10 @@ CHAT_ID = os.environ["CHAT_ID"]
 TIMEFRAMES = {"15m": ("15", 15), "1h": ("60", 60)}
 SL_PCT = 2.0
 TP_PCT = 6.0
-ADX_MIN = 20          # skip crossovers when ADX is below this (sideways market)
-TOP_N = 100           # only watch the top N pairs by 24h volume
+ADX_MIN = 20
+TOP_N = 100
+MAX_AWAY_PCT = 0.5                               # skip if price already moved this far from entry
+MAX_AGE_SEC = {"15m": 20 * 60, "1h": 30 * 60}    # skip crossovers older than this
 STATE_FILE = "state.json"
 WORKERS = 5
 
@@ -67,7 +69,6 @@ def top_pairs():
         return pairs
     chosen = [p for p, v in ranked[:TOP_N]]
     print("Top 5 by volume:", chosen[:5])
-    print(f"Volume of #{len(chosen)}: {ranked[len(chosen) - 1][1]:.0f} USDT")
     return chosen
 
 def add_adx(df, n=14):
@@ -93,17 +94,18 @@ def get_df(pair, res, minutes):
     df["ema"] = df["close"].ewm(span=50, adjust=False).mean()
     df["ma"] = df["close"].rolling(50).mean()
     add_adx(df)
-    return df.iloc[:-1]   # drop the unfinished candle
+    now_price = float(df.iloc[-1]["close"])      # price of the unfinished candle
+    return df.iloc[:-1], now_price
 
 def process(job):
     pair, label, res, minutes, old_t = job
     try:
-        df = get_df(pair, res, minutes)
+        df, now_price = get_df(pair, res, minutes)
         if len(df) < 60:
             return pair, label, None, []
         last_t = int(df.iloc[-1]["time"])
         if old_t is None:
-            return pair, label, last_t, []   # first sight: record only
+            return pair, label, last_t, []
         name = pair.replace("B-", "").replace("_", "") + ".P"
         msgs = []
         for i in range(1, len(df)):
@@ -111,15 +113,28 @@ def process(job):
             if int(cur["time"]) <= old_t:
                 continue
             if not (cur["adx"] >= ADX_MIN):
-                continue   # sideways market, skip
+                continue
+            t = float(cur["time"])
+            t = t / 1000 if t > 1e11 else t
+            age = time.time() - (t + minutes * 60)   # seconds since the candle closed
+            if age > MAX_AGE_SEC[label]:
+                continue                              # too old, skip
             adx = f"{cur['adx']:.0f}"
             if prev["ema"] <= prev["ma"] and cur["ema"] > cur["ma"]:
                 e = cur["high"]
+                away = (now_price - e) / e * 100
+                if abs(away) > MAX_AWAY_PCT:
+                    continue                          # price already ran away
                 msgs.append(f"🟢 LONG SIGNAL\n{name} | {label} | ADX {adx}\nEntry: {e:.6g}\n"
+                            f"Now: {now_price:.6g} ({away:+.2f}%)\n"
                             f"SL: {e*(1-SL_PCT/100):.6g}\nTP: {e*(1+TP_PCT/100):.6g}")
             elif prev["ema"] >= prev["ma"] and cur["ema"] < cur["ma"]:
                 e = cur["low"]
+                away = (now_price - e) / e * 100
+                if abs(away) > MAX_AWAY_PCT:
+                    continue
                 msgs.append(f"🔴 SHORT SIGNAL\n{name} | {label} | ADX {adx}\nEntry: {e:.6g}\n"
+                            f"Now: {now_price:.6g} ({away:+.2f}%)\n"
                             f"SL: {e*(1+SL_PCT/100):.6g}\nTP: {e*(1-TP_PCT/100):.6g}")
         return pair, label, last_t, msgs
     except Exception as ex:
