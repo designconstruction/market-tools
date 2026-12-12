@@ -12,6 +12,7 @@ TIMEFRAMES = {"15m": ("15", 15), "1h": ("60", 60)}
 SL_PCT = 2.0
 TP_PCT = 6.0
 ADX_MIN = 20          # skip crossovers when ADX is below this (sideways market)
+TOP_N = 100           # only watch the top N pairs by 24h volume
 STATE_FILE = "state.json"
 WORKERS = 5
 
@@ -26,7 +27,7 @@ def send(text):
     print("TELEGRAM:", r.status_code)
     time.sleep(1)
 
-def get_pairs():
+def all_pairs():
     try:
         items = client.get_active_instruments(["USDT"])
         pairs = [p for p in items if isinstance(p, str) and p.startswith("B-")]
@@ -35,6 +36,30 @@ def get_pairs():
     except Exception as ex:
         print("pair list error:", ex)
     return ["B-BTC_USDT", "B-ETH_USDT"]
+
+def quote_volume(pair):
+    try:
+        to_t = int(time.time())
+        raw = client.get_futures_candles(pair, to_t - 26 * 3600, to_t, "60")
+        df = pd.DataFrame(raw["data"]).sort_values("time").tail(24)
+        vol = (df["volume"].astype(float) * df["close"].astype(float)).sum()
+        return pair, float(vol)
+    except Exception:
+        return pair, None
+
+def top_pairs():
+    pairs = all_pairs()
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        results = list(ex.map(quote_volume, pairs))
+    ranked = sorted([r for r in results if r[1] is not None],
+                    key=lambda x: x[1], reverse=True)
+    if len(ranked) < 20:
+        print("volume ranking failed, using all pairs")
+        return pairs
+    chosen = [p for p, v in ranked[:TOP_N]]
+    print("Top 5 by volume:", chosen[:5])
+    print(f"Volume of #{len(chosen)}: {ranked[len(chosen) - 1][1]:.0f} USDT")
+    return chosen
 
 def add_adx(df, n=14):
     h, l, c = df["high"], df["low"], df["close"]
@@ -95,7 +120,7 @@ def process(job):
 first_run = not os.path.exists(STATE_FILE)
 state = {} if first_run else json.load(open(STATE_FILE))
 
-pairs = get_pairs()
+pairs = top_pairs()
 print("Pairs checked:", len(pairs))
 
 jobs = []
