@@ -22,7 +22,6 @@ def send(text):
     )
     print("TELEGRAM:", r.status_code, r.text)
 
-send("🔧 test from GitHub")
 
 def get_df(pair, res, minutes):
     to_t = int(time.time())
