@@ -19,12 +19,21 @@ WORKERS = 5
 client = Client()
 
 def send(text):
-    r = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": text},
-        timeout=15,
-    )
-    print("TELEGRAM:", r.status_code)
+    for attempt in range(4):
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                json={"chat_id": CHAT_ID, "text": text},
+                timeout=15,
+            )
+            print("TELEGRAM:", r.status_code)
+            if r.status_code == 200:
+                break
+            if r.status_code == 429:
+                time.sleep(5)
+        except Exception as e:
+            print("TELEGRAM error:", e)
+        time.sleep(3)
     time.sleep(1)
 
 def all_pairs():
