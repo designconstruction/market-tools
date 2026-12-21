@@ -9,15 +9,14 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
 
 TOP_N = 50
-DAYS = {"15m": 60, "1h": 180}
-RES = {"15m": ("15", 15), "1h": ("60", 60)}
-MAX_HOLD = {"15m": 96, "1h": 48}
-FEE_PCT = 0.10          # assumed round-trip fee + slippage, % of price
-SL, RR = 3.0, 3.0       # fixed for every variant
-ADXS = [20, 30]
+DAYS = 365
+SL = 3.0                       # initial stop %, also 1R
+FEES = [0.10, 0.20]            # round-trip fee + slippage, % of price
+MAXHOLD = {"1h": 72, "4h": 30}
+FLIP_CAP = 300
+ADX_MIN = 20
 MIN_N = 30
 WORKERS = 5
-BTC = "B-BTC_USDT"
 
 client = Client()
 
@@ -54,28 +53,45 @@ def top_pairs():
     res.sort(key=lambda x: x[1], reverse=True)
     return [p for p, v in res[:TOP_N]]
 
-def fetch(pair, label):
-    res, minutes = RES[label]
+def fetch_1h(pair):
     now = int(time.time())
-    start = now - DAYS[label] * 86400
-    chunk = minutes * 60 * 300
-    rows, t = [], now
+    start = now - DAYS * 86400
+    chunk = 3600 * 300
+    rows, t, empty = [], now, 0
     while t > start:
         f = t - chunk
+        got = None
         for _ in range(3):
             try:
-                raw = client.get_futures_candles(pair, f, t, res)
-                rows += raw["data"]
+                got = client.get_futures_candles(pair, f, t, "60")["data"]
                 break
             except Exception:
                 time.sleep(2)
+        if got:
+            rows += got
+            empty = 0
+        else:
+            empty += 1
+            if empty >= 3:
+                break
         t = f
     if not rows:
         return None
     df = pd.DataFrame(rows).drop_duplicates("time").sort_values("time").reset_index(drop=True)
     for c in ["open", "high", "low", "close", "volume"]:
         df[c] = df[c].astype(float)
-    return df.iloc[:-1]
+    tmax = float(df["time"].max())
+    unit = "ms" if tmax > 1e11 else "s"
+    df["dt"] = pd.to_datetime(df["time"].astype("int64"), unit=unit)
+    return df.iloc[:-1].reset_index(drop=True)
+
+def to_4h(df):
+    g = df.set_index("dt").resample("4h")
+    out = g.agg({"open": "first", "high": "max", "low": "min",
+                 "close": "last", "volume": "sum", "time": "first"})
+    out["cnt"] = g["close"].count()
+    out = out[out["cnt"] == 4].drop(columns="cnt").reset_index(drop=True)
+    return out.iloc[:-1].reset_index(drop=True)
 
 def add_adx(df, n=14):
     h, l, c = df["high"], df["low"], df["close"]
@@ -89,113 +105,165 @@ def add_adx(df, n=14):
     dx = 100 * (pdi - mdi).abs() / (pdi + mdi)
     df["adx"] = dx.ewm(alpha=1 / n, adjust=False).mean()
 
-def simulate(o, h, l, c, i, side, s, rr, maxhold):
+def prep(df):
+    df["ema"] = df["close"].ewm(span=50, adjust=False).mean()
+    df["ma"] = df["close"].rolling(50).mean()
+    add_adx(df)
+    return df
+
+def fixed(o, h, l, c, i, side, s, rr, maxhold):
     n = len(o)
     e = o[i + 1]
     tp = s * rr
+    end = min(i + 1 + maxhold, n - 1)
     if side == 1:
         sl_p, tp_p = e * (1 - s / 100), e * (1 + tp / 100)
+        for j in range(i + 1, end + 1):
+            if l[j] <= sl_p:
+                return (min(sl_p, o[j]) - e) / e * 100
+            if h[j] >= tp_p:
+                return tp
     else:
         sl_p, tp_p = e * (1 + s / 100), e * (1 - tp / 100)
-    end = min(i + 1 + maxhold, n - 1)
-    pct = None
-    for j in range(i + 1, end + 1):
-        if side == 1:
-            if l[j] <= sl_p:
-                pct = -s; break
-            if h[j] >= tp_p:
-                pct = tp; break
-        else:
+        for j in range(i + 1, end + 1):
             if h[j] >= sl_p:
-                pct = -s; break
+                return (e - max(sl_p, o[j])) / e * 100
             if l[j] <= tp_p:
-                pct = tp; break
-    if pct is None:
-        pct = (c[end] - e) / e * 100 * side
-    return (pct - FEE_PCT) / s
+                return tp
+    return side * (c[end] - e) / e * 100
 
-BTC_UP = {}
+def trail(o, h, l, c, i, side, s, t, maxhold):
+    n = len(o)
+    e = o[i + 1]
+    end = min(i + 1 + maxhold, n - 1)
+    if side == 1:
+        stop, ext = e * (1 - s / 100), e
+        for j in range(i + 1, end + 1):
+            if l[j] <= stop:
+                return (min(stop, o[j]) - e) / e * 100
+            ext = max(ext, h[j])
+            stop = max(stop, ext * (1 - t / 100))
+    else:
+        stop, ext = e * (1 + s / 100), e
+        for j in range(i + 1, end + 1):
+            if h[j] >= stop:
+                return (e - max(stop, o[j])) / e * 100
+            ext = min(ext, l[j])
+            stop = min(stop, ext * (1 + t / 100))
+    return side * (c[end] - e) / e * 100
 
-def run_pair(job):
-    pair, label = job
+def flip(o, h, l, c, i, side, s, k):
+    n = len(o)
+    e = o[i + 1]
+    last = min(k, i + FLIP_CAP, n - 1)
+    if side == 1:
+        sl_p = e * (1 - s / 100)
+        for j in range(i + 1, last + 1):
+            if l[j] <= sl_p:
+                return (min(sl_p, o[j]) - e) / e * 100
+    else:
+        sl_p = e * (1 + s / 100)
+        for j in range(i + 1, last + 1):
+            if h[j] >= sl_p:
+                return (e - max(sl_p, o[j])) / e * 100
+    if k <= i + FLIP_CAP and k + 1 <= n - 1:
+        x = o[k + 1]
+    else:
+        x = c[last]
+    return side * (x - e) / e * 100
+
+def run_pair(pair):
     out = []
     try:
-        df = fetch(pair, label)
-        if df is None or len(df) < 300:
+        d1 = fetch_1h(pair)
+        if d1 is None or len(d1) < 500:
             return out
-        df["ema"] = df["close"].ewm(span=50, adjust=False).mean()
-        df["ma"] = df["close"].rolling(50).mean()
-        df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
-        add_adx(df)
-        df["btc_up"] = df["time"].map(BTC_UP[label])
-        o, h, l, c, v = (df[k].values for k in ["open", "high", "low", "close", "volume"])
-        ema, ma, adx, tm = df["ema"].values, df["ma"].values, df["adx"].values, df["time"].values
-        e200, bu = df["ema200"].values, df["btc_up"].values
-        for i in range(200, len(df) - 2):
-            if ema[i - 1] <= ma[i - 1] and ema[i] > ma[i]:
-                side = 1
-            elif ema[i - 1] >= ma[i - 1] and ema[i] < ma[i]:
-                side = -1
-            else:
+        for tf, df in (("1h", d1), ("4h", to_4h(d1))):
+            if len(df) < 300:
                 continue
-            trend = bool(c[i] > e200[i]) if side == 1 else bool(c[i] < e200[i])
-            btc = bool(bu[i] == 1) if side == 1 else bool(bu[i] == 0)
-            avgv = v[i - 20:i].mean()
-            vol = bool(avgv > 0 and v[i] > 1.5 * avgv)
-            r = simulate(o, h, l, c, i, side, SL, RR, MAX_HOLD[label])
-            out.append((pair, label, side, int(tm[i]), float(adx[i]), trend, btc, vol, float(r)))
+            df = prep(df.copy())
+            o, h, l, c = (df[k].values for k in ["open", "high", "low", "close"])
+            ema, ma, adx, tm = df["ema"].values, df["ma"].values, df["adx"].values, df["time"].values
+            n = len(df)
+            up = np.zeros(n, bool)
+            dn = np.zeros(n, bool)
+            up[1:] = (ema[:-1] <= ma[:-1]) & (ema[1:] > ma[1:])
+            dn[1:] = (ema[:-1] >= ma[:-1]) & (ema[1:] < ma[1:])
+            up_idx, dn_idx = np.flatnonzero(up), np.flatnonzero(dn)
+            mh = MAXHOLD[tf]
+            for i in range(200, n - 2):
+                if up[i]:
+                    side, opp = 1, dn_idx
+                elif dn[i]:
+                    side, opp = -1, up_idx
+                else:
+                    continue
+                pos = np.searchsorted(opp, i, side="right")
+                k = int(opp[pos]) if pos < len(opp) else n
+                ts = float(tm[i])
+                ts = ts / 1000 if ts > 1e11 else ts
+                res = {
+                    "fixed3R": fixed(o, h, l, c, i, side, SL, 3.0, mh),
+                    "fixed2R": fixed(o, h, l, c, i, side, SL, 2.0, mh),
+                    "trail3": trail(o, h, l, c, i, side, SL, 3.0, mh),
+                    "trail6": trail(o, h, l, c, i, side, SL, 6.0, mh),
+                    "flipexit": flip(o, h, l, c, i, side, SL, k),
+                }
+                for name, pct in res.items():
+                    out.append((pair, tf, side, ts, float(adx[i]), name, pct / SL))
     except Exception as ex:
-        print(pair, label, "error:", ex)
+        print(pair, "error:", ex)
     return out
-
-for lb in ("15m", "1h"):
-    b = fetch(BTC, lb)
-    b["btc_ema"] = b["close"].ewm(span=50, adjust=False).mean()
-    b["up"] = (b["close"] > b["btc_ema"]).astype(float)
-    BTC_UP[lb] = b.set_index("time")["up"]
 
 pairs = top_pairs()
 print("pairs:", len(pairs))
-jobs = [(p, lb) for p in pairs for lb in ("15m", "1h")]
 records = []
 with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-    for out in ex.map(run_pair, jobs):
+    for out in ex.map(run_pair, pairs):
         records += out
 print("records:", len(records))
 
-df = pd.DataFrame(records, columns=["pair", "tf", "side", "time", "adx", "trend", "btc", "vol", "R"])
+df = pd.DataFrame(records, columns=["pair", "tf", "side", "ts", "adx", "style", "Rg"])
 df.to_csv("raw_trades.csv", index=False)
 
-VARIANTS = [("base", []), ("+trend200", ["trend"]), ("+btc", ["btc"]), ("+volume", ["vol"]),
-            ("+trend+btc", ["trend", "btc"]), ("+all3", ["trend", "btc", "vol"])]
+def net(d, fee):
+    return d.Rg - fee / SL
 
-rows, lines = [], [f"BACKTEST 2 (top {TOP_N}, SL{SL} RR{RR}, fee {FEE_PCT}%, next-open entry)",
-                   "avgR +- 95% margin | h1/h2 = avgR first/second half of period"]
-for tf in ("15m", "1h"):
+lines = [f"BACKTEST 3 (top {TOP_N}, stop {SL}%, ADX>={ADX_MIN}, next-open entry)",
+         "avgR +- 95% margin | f.20 = avgR at 0.20% fee | t1/t2/t3 = thirds of period | L/S = long/short"]
+rows = []
+for tf in ("1h", "4h"):
     d_tf = df[df.tf == tf]
     if d_tf.empty:
         lines.append(f"\n{tf}: no data")
         continue
-    mid = d_tf["time"].quantile(0.5)
-    b0 = d_tf[d_tf.adx >= 20]
-    lines.append(f"\n{tf}: LONG avgR {b0[b0.side == 1].R.mean():+.3f} (n={len(b0[b0.side == 1])}) | "
-                 f"SHORT avgR {b0[b0.side == -1].R.mean():+.3f} (n={len(b0[b0.side == -1])})")
-    for a in ADXS:
-        lines.append(f"{tf} ADX>={a}")
-        for name, cols in VARIANTS:
-            d = d_tf[d_tf.adx >= a]
-            for cname in cols:
-                d = d[d[cname]]
-            n = len(d)
-            if n < MIN_N:
-                continue
-            avg = d.R.mean()
-            margin = 1.96 * d.R.std() / np.sqrt(n)
-            h1 = d[d.time < mid].R.mean()
-            h2 = d[d.time >= mid].R.mean()
-            rows.append(dict(tf=tf, adx_min=a, variant=name, n=n, win_pct=round((d.R > 0).mean() * 100, 1),
-                             avgR=round(avg, 3), margin=round(margin, 3), h1=round(h1, 3), h2=round(h2, 3)))
-            lines.append(f" {name:<11} n={n} win={(d.R > 0).mean() * 100:.0f}% avgR={avg:+.3f}+-{margin:.3f} h1={h1:+.2f} h2={h2:+.2f}")
+    t0 = pd.to_datetime(d_tf.ts.min(), unit="s").date()
+    t1 = pd.to_datetime(d_tf.ts.max(), unit="s").date()
+    q1, q2 = d_tf.ts.quantile([1 / 3, 2 / 3])
+    lines.append(f"\n{tf}: {d_tf.pair.nunique()} coins, {t0} to {t1}")
+    variants = [(s, d_tf[(d_tf.style == s) & (d_tf.adx >= ADX_MIN)]) for s in
+                ["fixed3R", "fixed2R", "trail3", "trail6", "flipexit"]]
+    variants.append(("fixed3R noADX", d_tf[d_tf.style == "fixed3R"]))
+    for name, d in variants:
+        if len(d) < MIN_N:
+            continue
+        r1 = net(d, FEES[0])
+        r2 = net(d, FEES[1])
+        n = len(d)
+        avg = r1.mean()
+        m = 1.96 * r1.std() / np.sqrt(n)
+        th = [net(d[(d.ts < q1)], FEES[0]).mean(),
+              net(d[(d.ts >= q1) & (d.ts < q2)], FEES[0]).mean(),
+              net(d[(d.ts >= q2)], FEES[0]).mean()]
+        lg = net(d[d.side == 1], FEES[0]).mean()
+        sh = net(d[d.side == -1], FEES[0]).mean()
+        rows.append(dict(tf=tf, style=name, n=n, win=round((r1 > 0).mean() * 100, 1),
+                         avgR=round(avg, 3), margin=round(m, 3), avgR_fee20=round(r2.mean(), 3),
+                         t1=round(th[0], 3), t2=round(th[1], 3), t3=round(th[2], 3),
+                         long=round(lg, 3), short=round(sh, 3)))
+        lines.append(f"{name:<13} n={n} win={(r1 > 0).mean() * 100:.0f}% avgR={avg:+.3f}+-{m:.3f} "
+                     f"f.20={r2.mean():+.3f} t={th[0]:+.2f}/{th[1]:+.2f}/{th[2]:+.2f} "
+                     f"L={lg:+.2f} S={sh:+.2f}")
 pd.DataFrame(rows).to_csv("results.csv", index=False)
 msg = "\n".join(lines)
 print(msg)
